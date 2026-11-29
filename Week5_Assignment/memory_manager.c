@@ -11,6 +11,15 @@
 
 typedef enum { BLOCK_FREE = 0, BLOCK_ALLOCATED = 1 } BlockStatus;
 typedef enum { FIRST_FIT = 1, BEST_FIT = 2, WORST_FIT = 3 } Strategy;
+typedef enum {
+    MENU_ALLOCATE = 1,
+    MENU_RELEASE  = 2,
+    MENU_RESIZE   = 3,
+    MENU_MAP      = 4,
+    MENU_STATS    = 5,
+    MENU_STRATEGY = 6,
+    MENU_EXIT     = 7
+} MenuOption;
 
 typedef struct {
     size_t      start;
@@ -264,14 +273,24 @@ static void verify(const MemoryManager *mm)
         fprintf(stderr, "INTERNAL ERROR: memory map is inconsistent!\n");
 }
 
+static int require_allocated_block(const MemoryManager *mm, int id,
+                                   const char *action)
+{
+    int idx = find_block_by_id(mm, id);
+    if (idx < 0) {
+        if (id > 0 && id < mm->next_id)
+            printf("%s failed: allocation #%d was already released.\n",
+                   action, id);
+        else
+            printf("%s failed: unknown allocation ID %d.\n", action, id);
+    }
+    return idx;
+}
+
 static void allocate_memory(MemoryManager *mm, size_t size)
 {
     if (mm->next_id == INT_MAX) {
         printf("Allocation failed: no more allocation IDs available.\n");
-        return;
-    }
-    if (!ensure_capacity(mm, mm->count + 1)) {
-        printf("Allocation failed: could not grow block metadata.\n");
         return;
     }
 
@@ -282,6 +301,11 @@ static void allocate_memory(MemoryManager *mm, size_t size)
         return;
     }
 
+    if (mm->blocks[idx].size > size && !ensure_capacity(mm, mm->count + 1)) {
+        printf("Allocation failed: could not grow block metadata.\n");
+        return;
+    }
+
     int id = mm->next_id++;
     split_and_assign(mm, (size_t)idx, size, id);
     fill_pattern(mm, mm->blocks[idx].start, size, id);
@@ -289,31 +313,108 @@ static void allocate_memory(MemoryManager *mm, size_t size)
            id, mm->blocks[idx].start, mm->blocks[idx].size);
 }
 
-static void release_memory(MemoryManager *mm, int id)
+static void release_memory(MemoryManager *mm, size_t idx)
 {
-    int idx = find_block_by_id(mm, id);
-    if (idx < 0) {
-        if (id > 0 && id < mm->next_id)
-            printf("Release failed: allocation #%d was already released.\n", id);
-        else
-            printf("Release failed: unknown allocation ID %d.\n", id);
-        return;
-    }
-
     mm->blocks[idx].status = BLOCK_FREE;
     mm->blocks[idx].id = 0;
     merge_free_blocks(mm);
     printf("Allocation released.\n");
 }
 
-static void resize_allocation(MemoryManager *mm, int id, size_t new_size)
+static void shrink_allocation(MemoryManager *mm, size_t idx, size_t new_size)
 {
-    int found = find_block_by_id(mm, id);
-    if (found < 0) {
-        printf("Resize failed: unknown allocation ID %d.\n", id);
+    int id = mm->blocks[idx].id;
+    size_t old_size = mm->blocks[idx].size;
+    size_t diff = old_size - new_size;
+    int next_free = (idx + 1 < mm->count &&
+                     mm->blocks[idx + 1].status == BLOCK_FREE);
+
+    if (next_free) {
+        mm->blocks[idx + 1].start -= diff;
+        mm->blocks[idx + 1].size  += diff;
+    } else {
+        if (!ensure_capacity(mm, mm->count + 1)) {
+            printf("Resize failed: could not grow block metadata. "
+                   "Original allocation unchanged.\n");
+            return;
+        }
+        Block rest;
+        rest.start  = mm->blocks[idx].start + new_size;
+        rest.size   = diff;
+        rest.id     = 0;
+        rest.status = BLOCK_FREE;
+        insert_block(mm, idx + 1, rest);
+    }
+    mm->blocks[idx].size = new_size;
+    merge_free_blocks(mm);
+    printf("Allocation #%d shrunk from %zu to %zu bytes (in place).\n",
+           id, old_size, new_size);
+}
+
+static int grow_in_place(MemoryManager *mm, size_t idx, size_t new_size)
+{
+    size_t old_size = mm->blocks[idx].size;
+    size_t extra = new_size - old_size;
+    if (idx + 1 >= mm->count ||
+        mm->blocks[idx + 1].status != BLOCK_FREE ||
+        mm->blocks[idx + 1].size < extra)
+        return 0;
+
+    int id = mm->blocks[idx].id;
+    size_t old_end = mm->blocks[idx].start + old_size;
+    mm->blocks[idx + 1].start += extra;
+    mm->blocks[idx + 1].size  -= extra;
+    if (mm->blocks[idx + 1].size == 0)
+        remove_block(mm, idx + 1);
+    mm->blocks[idx].size = new_size;
+    fill_pattern(mm, old_end, extra, id);
+    printf("Allocation #%d grown from %zu to %zu bytes (in place, "
+           "Start: %zu).\n", id, old_size, new_size, mm->blocks[idx].start);
+    return 1;
+}
+
+static void move_allocation(MemoryManager *mm, size_t idx, size_t new_size)
+{
+    int target = find_free_block(mm, new_size);
+    if (target < 0) {
+        printf("Resize failed: cannot expand in place and no free block of "
+               "%zu bytes exists. Original allocation unchanged.\n", new_size);
+        report_failure_reason(mm, new_size);
         return;
     }
-    size_t idx = (size_t)found;
+
+    int will_split = (mm->blocks[target].size > new_size);
+    if (will_split && !ensure_capacity(mm, mm->count + 1)) {
+        printf("Resize failed: could not grow block metadata. "
+               "Original allocation unchanged.\n");
+        return;
+    }
+
+    int id = mm->blocks[idx].id;
+    size_t old_size = mm->blocks[idx].size;
+    size_t old_start = mm->blocks[idx].start;
+    size_t extra = new_size - old_size;
+
+    split_and_assign(mm, (size_t)target, new_size, id);
+    if (will_split && (size_t)target < idx)
+        idx++;
+
+    size_t new_start = mm->blocks[(size_t)target].start;
+    memcpy(mm->pool + new_start, mm->pool + old_start, old_size);
+    fill_pattern(mm, new_start + old_size, extra, id);
+
+    mm->blocks[idx].status = BLOCK_FREE;
+    mm->blocks[idx].id = 0;
+    merge_free_blocks(mm);
+
+    printf("Allocation #%d moved and grown from %zu to %zu bytes "
+           "(old Start: %zu, new Start: %zu).\n",
+           id, old_size, new_size, old_start, new_start);
+}
+
+static void resize_allocation(MemoryManager *mm, size_t idx, size_t new_size)
+{
+    int id = mm->blocks[idx].id;
     size_t old_size = mm->blocks[idx].size;
 
     if (new_size == old_size) {
@@ -323,85 +424,12 @@ static void resize_allocation(MemoryManager *mm, int id, size_t new_size)
     }
 
     if (new_size < old_size) {
-        size_t diff = old_size - new_size;
-        int next_free = (idx + 1 < mm->count &&
-                         mm->blocks[idx + 1].status == BLOCK_FREE);
-
-        if (next_free) {
-            mm->blocks[idx + 1].start -= diff;
-            mm->blocks[idx + 1].size  += diff;
-        } else {
-            if (!ensure_capacity(mm, mm->count + 1)) {
-                printf("Resize failed: could not grow block metadata. "
-                       "Original allocation unchanged.\n");
-                return;
-            }
-            Block rest;
-            rest.start  = mm->blocks[idx].start + new_size;
-            rest.size   = diff;
-            rest.id     = 0;
-            rest.status = BLOCK_FREE;
-            insert_block(mm, idx + 1, rest);
-        }
-        mm->blocks[idx].size = new_size;
-        merge_free_blocks(mm);
-        printf("Allocation #%d shrunk from %zu to %zu bytes (in place).\n",
-               id, old_size, new_size);
+        shrink_allocation(mm, idx, new_size);
         return;
     }
 
-    size_t extra = new_size - old_size;
-    if (idx + 1 < mm->count &&
-        mm->blocks[idx + 1].status == BLOCK_FREE &&
-        mm->blocks[idx + 1].size >= extra) {
-
-        size_t old_end = mm->blocks[idx].start + old_size;
-        mm->blocks[idx + 1].start += extra;
-        mm->blocks[idx + 1].size  -= extra;
-        if (mm->blocks[idx + 1].size == 0)
-            remove_block(mm, idx + 1);
-        mm->blocks[idx].size = new_size;
-        fill_pattern(mm, old_end, extra, id);
-        printf("Allocation #%d grown from %zu to %zu bytes (in place, "
-               "Start: %zu).\n", id, old_size, new_size, mm->blocks[idx].start);
-        return;
-    }
-
-    if (!ensure_capacity(mm, mm->count + 1)) {
-        printf("Resize failed: could not grow block metadata. "
-                       "Original allocation unchanged.\n");
-        return;
-    }
-
-    int target = find_free_block(mm, new_size);
-    if (target < 0) {
-        printf("Resize failed: cannot expand in place and no free block of "
-               "%zu bytes exists. Original allocation unchanged.\n", new_size);
-        report_failure_reason(mm, new_size);
-        return;
-    }
-
-    size_t old_start = mm->blocks[idx].start;
-    split_and_assign(mm, (size_t)target, new_size, id);   
-
-    size_t new_start = 0;
-    size_t old_idx = 0;
-    for (size_t i = 0; i < mm->count; i++) {
-        if (mm->blocks[i].start == old_start)
-            old_idx = i;
-    }
-    new_start = mm->blocks[(size_t)target].start;
-
-    memcpy(mm->pool + new_start, mm->pool + old_start, old_size);
-    fill_pattern(mm, new_start + old_size, extra, id);
-
-    mm->blocks[old_idx].status = BLOCK_FREE;
-    mm->blocks[old_idx].id = 0;
-    merge_free_blocks(mm);
-
-    printf("Allocation #%d moved and grown from %zu to %zu bytes "
-           "(old Start: %zu, new Start: %zu).\n",
-           id, old_size, new_size, old_start, new_start);
+    if (!grow_in_place(mm, idx, new_size))
+        move_allocation(mm, idx, new_size);
 }
 
 static int read_long(const char *prompt, long *out)
@@ -414,7 +442,7 @@ static int read_long(const char *prompt, long *out)
         if (fgets(buf, sizeof buf, stdin) == NULL)
             return 0;
 
-        if (strchr(buf, '\n') == NULL) {
+        if (strchr(buf, '\n') == NULL && !feof(stdin)) {
             int c;
             while ((c = getchar()) != '\n' && c != EOF)
                 ;
@@ -508,6 +536,86 @@ static void destroy_manager(MemoryManager *mm)
     mm->count = mm->capacity = 0;
 }
 
+static int read_valid_size(const char *prompt, size_t pool_size, size_t *out)
+{
+    long size;
+    if (!read_long(prompt, &size))
+        return -1;
+    if (size <= 0 || (size_t)size > pool_size) {
+        printf("Invalid size. Must be between 1 and %zu bytes.\n", pool_size);
+        return 0;
+    }
+    *out = (size_t)size;
+    return 1;
+}
+
+static int read_valid_id(int *out)
+{
+    long id;
+    if (!read_long("Allocation ID: ", &id))
+        return -1;
+    if (id <= 0 || id > INT_MAX) {
+        printf("Invalid allocation ID. IDs are positive integers.\n");
+        return 0;
+    }
+    *out = (int)id;
+    return 1;
+}
+
+static int handle_allocate(MemoryManager *mm)
+{
+    size_t size;
+    int rc = read_valid_size("Requested size: ", mm->pool_size, &size);
+    if (rc < 0)
+        return 0;
+    if (rc > 0) {
+        allocate_memory(mm, size);
+        verify(mm);
+    }
+    return 1;
+}
+
+static int handle_release(MemoryManager *mm)
+{
+    int id;
+    int rc = read_valid_id(&id);
+    if (rc < 0)
+        return 0;
+    if (rc == 0)
+        return 1;
+
+    int idx = require_allocated_block(mm, id, "Release");
+    if (idx >= 0) {
+        release_memory(mm, (size_t)idx);
+        verify(mm);
+    }
+    return 1;
+}
+
+static int handle_resize(MemoryManager *mm)
+{
+    int id;
+    int rc = read_valid_id(&id);
+    if (rc < 0)
+        return 0;
+    if (rc == 0)
+        return 1;
+
+    int idx = require_allocated_block(mm, id, "Resize");
+    if (idx < 0)
+        return 1;
+
+    size_t size;
+    rc = read_valid_size("New size: ", mm->pool_size, &size);
+    if (rc < 0)
+        return 0;
+    if (rc > 0) {
+        resize_allocation(mm, (size_t)idx, size);
+        verify(mm);
+    }
+    return 1;
+}
+
 int main(void)
 {
     MemoryManager mm;
@@ -533,72 +641,40 @@ int main(void)
         return 0;
     }
 
-    for (;;) {
+    int running = 1;
+    while (running) {
         print_menu();
         if (!read_long("Choice: ", &value))
             break;
 
-        if (value == 7) {
-            printf("Exiting. Goodbye!\n");
+        switch ((MenuOption)value) {
+        case MENU_ALLOCATE:
+            running = handle_allocate(&mm);
             break;
-        }
-
-        switch (value) {
-        case 1: {
-            long size;
-            if (!read_long("Requested size: ", &size)) goto done;
-            if (size <= 0 || (size_t)size > mm.pool_size) {
-                printf("Invalid size. Must be between 1 and %zu bytes.\n",
-                       mm.pool_size);
-                break;
-            }
-            allocate_memory(&mm, (size_t)size);
-            verify(&mm);
+        case MENU_RELEASE:
+            running = handle_release(&mm);
             break;
-        }
-        case 2: {
-            long id;
-            if (!read_long("Allocation ID: ", &id)) goto done;
-            if (id <= 0 || id > INT_MAX) {
-                printf("Invalid allocation ID. IDs are positive integers.\n");
-                break;
-            }
-            release_memory(&mm, (int)id);
-            verify(&mm);
+        case MENU_RESIZE:
+            running = handle_resize(&mm);
             break;
-        }
-        case 3: {
-            long id, size;
-            if (!read_long("Allocation ID: ", &id)) goto done;
-            if (id <= 0 || id > INT_MAX) {
-                printf("Invalid allocation ID. IDs are positive integers.\n");
-                break;
-            }
-            if (!read_long("New size: ", &size)) goto done;
-            if (size <= 0 || (size_t)size > mm.pool_size) {
-                printf("Invalid size. Must be between 1 and %zu bytes.\n",
-                       mm.pool_size);
-                break;
-            }
-            resize_allocation(&mm, (int)id, (size_t)size);
-            verify(&mm);
-            break;
-        }
-        case 4:
+        case MENU_MAP:
             display_map(&mm);
             break;
-        case 5:
+        case MENU_STATS:
             display_stats(&mm);
             break;
-        case 6:
-            if (!choose_strategy(&mm)) goto done;
+        case MENU_STRATEGY:
+            running = choose_strategy(&mm);
+            break;
+        case MENU_EXIT:
+            printf("Exiting. Goodbye!\n");
+            running = 0;
             break;
         default:
             printf("Invalid choice. Enter a number from 1 to 7.\n");
         }
     }
 
-done:
     destroy_manager(&mm);
     return 0;
 }
