@@ -2,11 +2,12 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define MIN_MATRIX_SIZE 2
 #define MAX_MATRIX_SIZE 10
-#define MAX_INTENSITY   256
+#define MAX_INTENSITY   255
 
 static void print_matrix(int **grid, int matrix_size) {
     int **cell = grid;
@@ -86,45 +87,55 @@ static bool smooth(int **grid, int matrix_size) {
     return true;
 }
 
-static int read_matrix_size(void) {
+static bool read_matrix_size(int *matrix_size) {
     char buffer[64];
     while (1) {
         printf("Enter matrix size (%d-%d): ", MIN_MATRIX_SIZE, MAX_MATRIX_SIZE);
         if (!fgets(buffer, sizeof(buffer), stdin)) {
-            return -1;
+            fprintf(stderr, "No input received.\n");
+            return false;
+        }
+
+        bool has_trailing_chars = false;
+        if (!strchr(buffer, '\n')) {
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF) {
+                if (ch != ' ' && ch != '\t' && ch != '\r') {
+                    has_trailing_chars = true;
+                }
+            }
         }
 
         char *endptr;
         errno = 0;
         long val = strtol(buffer, &endptr, 10);
 
-        if (endptr == buffer || errno == ERANGE) {
-            printf("Invalid size. Must be between %d and %d.\n", MIN_MATRIX_SIZE, MAX_MATRIX_SIZE);
-            continue;
+        if (endptr != buffer && errno != ERANGE) {
+            while (*endptr == ' ' || *endptr == '\t' || *endptr == '\r' || *endptr == '\n') {
+                endptr++;
+            }
+            if (*endptr == '\0' && !has_trailing_chars && val >= MIN_MATRIX_SIZE && val <= MAX_MATRIX_SIZE) {
+                *matrix_size = (int)val;
+                return true;
+            }
         }
 
-        while (*endptr == ' ' || *endptr == '\t' || *endptr == '\r' || *endptr == '\n') {
-            endptr++;
-        }
-
-        if (*endptr != '\0' || val < MIN_MATRIX_SIZE || val > MAX_MATRIX_SIZE) {
-            printf("Invalid size. Must be between %d and %d.\n", MIN_MATRIX_SIZE, MAX_MATRIX_SIZE);
-            continue;
-        }
-
-        return (int)val;
+        printf("Invalid size. Must be between %d and %d.\n", MIN_MATRIX_SIZE, MAX_MATRIX_SIZE);
     }
 }
 
-static void free_matrix(int **grid, int matrix_size) {
+static void free_cells(int **grid, int count) {
     if (!grid) {
         return;
     }
-    int total_cells = matrix_size * matrix_size;
-    for (int **cell = grid; cell < grid + total_cells; cell++) {
+    for (int **cell = grid; cell < grid + count; cell++) {
         free(*cell);
     }
     free(grid);
+}
+
+static void free_matrix(int **grid, int matrix_size) {
+    free_cells(grid, matrix_size * matrix_size);
 }
 
 static int **create_matrix(int matrix_size) {
@@ -139,21 +150,18 @@ static int **create_matrix(int matrix_size) {
         *cell = malloc(sizeof(int));
         if (!*cell) {
             fprintf(stderr, "Out of memory\n");
-            for (int **cleanup = grid; cleanup < cell; cleanup++) {
-                free(*cleanup);
-            }
-            free(grid);
+            free_cells(grid, (int)(cell - grid));
             return NULL;
         }
-        **cell = rand() % MAX_INTENSITY;
+        **cell = rand() % (MAX_INTENSITY + 1);
     }
 
     return grid;
 }
 
 int main(void) {
-    int matrix_size = read_matrix_size();
-    if (matrix_size < 0) {
+    int matrix_size;
+    if (!read_matrix_size(&matrix_size)) {
         return 1;
     }
 
